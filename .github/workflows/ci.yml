@@ -1,0 +1,49 @@
+# CI/CD for the churn service. If you keep each project in its own repo this file works as-is;
+# in a monorepo, move it to the repo root .github/workflows/ and add `working-directory`.
+name: ci
+
+on:
+  push: { branches: [main] }
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+      - run: ruff check src tests
+      - run: pytest -q
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t churn-api:${{ github.sha }} .
+      - name: smoke test the container
+        run: |
+          docker run -d -p 8000:8000 --name api churn-api:${{ github.sha }}
+          for i in $(seq 1 20); do curl -sf localhost:8000/health && break || sleep 2; done
+          curl -sf localhost:8000/model/info
+
+  deploy:
+    # Template: deploys to Google Cloud Run when repo variable DEPLOY=true and secrets are configured.
+    # (AWS alternative: push the image to ECR and run it on ECS Fargate / App Runner.)
+    needs: docker
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: churn-api
+          region: asia-south1
+          source: .
